@@ -70,6 +70,7 @@ jobs:
       issues: write
       checks: read
       statuses: read
+      actions: read
       id-token: write
     strategy:
       fail-fast: false
@@ -106,6 +107,7 @@ jobs:
             skip "Major-Update"
           fi
           rc=0; gh pr checks "$PR" > .review/checks.txt 2>&1 || rc=$?
+          echo "gh pr checks rc=$rc"; cat .review/checks.txt
           if [ "$rc" -ne 0 ]; then
             echo "ok=false" >> "$GITHUB_OUTPUT"
             echo "PR #$PR wartet: Checks nicht grün (Code $rc), nächster Lauf versucht es erneut." >> "$GITHUB_STEP_SUMMARY"
