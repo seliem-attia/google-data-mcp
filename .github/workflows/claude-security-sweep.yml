@@ -1,7 +1,8 @@
 # Sicherheits-Check alle 2 Tage über alles, was seit dem letzten Lauf auf dem
 # Standard-Branch dazugekommen ist. Ohne neue Commits kostet ein Lauf keine Tokens.
-# Befunde landen in einem Issue "[Security-Sweep] <Datum>". Öffentliche Repos werden
-# übersprungen, damit offene Lücken nicht öffentlich sichtbar werden.
+# Private Repos: Befunde landen in einem Issue "[Security-Sweep] <Datum>".
+# Öffentliche Repos: Befunde gehen als Code-Scanning-Warnungen in den Security-Tab,
+# den nur Leute mit Schreibrecht sehen. Ins öffentliche Log kommt kein Befund.
 name: Claude Security Sweep
 
 on:
@@ -21,6 +22,7 @@ jobs:
       contents: read
       issues: write
       actions: read
+      security-events: write
       id-token: write
     steps:
       - uses: actions/checkout@v7
@@ -35,9 +37,10 @@ jobs:
           set -euo pipefail
           echo "run=false" >> "$GITHUB_OUTPUT"
 
-          if [ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .private)" != "true" ]; then
-            echo "Oeffentliches Repo: Sweep uebersprungen (Befunde waeren oeffentlich sichtbar)."
-            exit 0
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .private)" = "true" ]; then
+            echo "public=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "public=true" >> "$GITHUB_OUTPUT"
           fi
 
           HEAD_SHA=$(git rev-parse HEAD)
@@ -72,7 +75,7 @@ jobs:
           echo "Sweep ueber $CHANGED Dateien, $BASE..$HEAD_SHA"
 
       - uses: anthropics/claude-code-action@v1
-        if: steps.gate.outputs.run == 'true'
+        if: steps.gate.outputs.run == 'true' && steps.gate.outputs.public == 'false'
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           prompt: |
@@ -103,3 +106,67 @@ jobs:
             --model claude-sonnet-5-5
             --max-turns 40
             --allowedTools "Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(gh issue list:*),Bash(gh issue create:*),Bash(gh issue comment:*)"
+
+      # Öffentliche Repos: gleicher Check, aber Ergebnis nur als JSON, kein Issue.
+      - name: Claude prüft (öffentliches Repo)
+        id: pub
+        if: steps.gate.outputs.run == 'true' && steps.gate.outputs.public == 'true'
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          prompt: |
+            BASE: ${{ steps.gate.outputs.base }}
+            HEAD: ${{ steps.gate.outputs.head }}
+
+            Mach einen Sicherheits-Check über alles, was sich zwischen BASE und HEAD auf dem Standard-Branch geändert hat.
+            Starte mit `git diff --stat BASE HEAD`, sieh dir dann die geänderten Dateien an. Prüfe nicht das ganze Repository.
+            Suche nach Secrets im Code, fehlender Authentifizierung, Injection, SSRF, Path Traversal, ungeprüften Eingaben,
+            zu weiten Berechtigungen in Workflows und riskanten neuen Abhängigkeiten.
+            Melde nur, was du im Code belegen kannst. Ändere keinen Code. Schreib den Wert eines Secrets nie in die Antwort.
+            Gib jeden Befund mit Datei (Pfad relativ zum Repo), Zeile, Einstufung, kurzem Titel und Beschreibung samt Behebung zurück,
+            auf Deutsch in Du-Form. Keine Befunde: leere Liste.
+          claude_args: |
+            --model claude-sonnet-5-5
+            --max-turns 40
+            --max-budget-usd 1
+            --permission-mode default
+            --allowedTools "Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*)"
+            --disallowedTools "Edit,Write,WebFetch,WebSearch"
+            --json-schema '{"type":"object","properties":{"findings":{"type":"array","items":{"type":"object","properties":{"severity":{"type":"string","enum":["kritisch","hoch","mittel","niedrig"]},"file":{"type":"string"},"line":{"type":"integer"},"title":{"type":"string"},"detail":{"type":"string"}},"required":["severity","file","title","detail"]}}},"required":["findings"]}'
+
+      - name: Befunde in den Security-Tab (öffentliches Repo)
+        id: sarif
+        if: steps.pub.outcome == 'success'
+        env:
+          OUT: ${{ steps.pub.outputs.structured_output }}
+        run: |
+          set -euo pipefail
+          [ -n "${OUT:-}" ] || OUT='{"findings":[]}'
+          n=$(jq '.findings | length' <<< "$OUT")
+          echo "count=$n" >> "$GITHUB_OUTPUT"
+          echo "Security-Sweep: $n Befunde (Details im Security-Tab, nur mit Schreibrecht sichtbar)." >> "$GITHUB_STEP_SUMMARY"
+          [ "$n" -gt 0 ] || exit 0
+          jq '{
+            "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+            version: "2.1.0",
+            runs: [{
+              tool: {driver: {name: "Claude Security Sweep", informationUri: "https://docs.anthropic.com",
+                rules: [.findings | to_entries[] | {id: ("sweep-" + (.key|tostring)), shortDescription: {text: .value.title},
+                  properties: {"security-severity": ({"kritisch":"9.5","hoch":"8.0","mittel":"5.5","niedrig":"3.0"}[.value.severity])}}]}},
+              results: [.findings | to_entries[] | {
+                ruleId: ("sweep-" + (.key|tostring)),
+                level: ({"kritisch":"error","hoch":"error","mittel":"warning","niedrig":"note"}[.value.severity]),
+                message: {text: (.value.title + ": " + .value.detail)},
+                locations: [{physicalLocation: {artifactLocation: {uri: .value.file},
+                  region: {startLine: ((.value.line // 1) | if . < 1 then 1 else . end)}}}]
+              }]
+            }]
+          }' <<< "$OUT" > "$RUNNER_TEMP/claude-sweep.sarif"
+
+      - name: SARIF hochladen
+        if: steps.sarif.outputs.count != '' && steps.sarif.outputs.count != '0'
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: ${{ runner.temp }}/claude-sweep.sarif
+          # Eigene Kategorie je Lauf, sonst gälten frühere Befunde beim nächsten Lauf als behoben.
+          category: claude-sweep-${{ github.run_id }}
