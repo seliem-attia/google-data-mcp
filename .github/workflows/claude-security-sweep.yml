@@ -1,0 +1,105 @@
+# Sicherheits-Check alle 2 Tage über alles, was seit dem letzten Lauf auf dem
+# Standard-Branch dazugekommen ist. Ohne neue Commits kostet ein Lauf keine Tokens.
+# Befunde landen in einem Issue "[Security-Sweep] <Datum>". Öffentliche Repos werden
+# übersprungen, damit offene Lücken nicht öffentlich sichtbar werden.
+name: Claude Security Sweep
+
+on:
+  schedule:
+    - cron: "17 3 */2 * *"
+  workflow_dispatch:
+
+concurrency:
+  group: claude-security-sweep
+  cancel-in-progress: false
+
+jobs:
+  sweep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      issues: write
+      actions: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Gate - neue relevante Commits seit dem letzten erfolgreichen Lauf?
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo "run=false" >> "$GITHUB_OUTPUT"
+
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .private)" != "true" ]; then
+            echo "Oeffentliches Repo: Sweep uebersprungen (Befunde waeren oeffentlich sichtbar)."
+            exit 0
+          fi
+
+          HEAD_SHA=$(git rev-parse HEAD)
+          BASE=$(gh run list --workflow claude-security-sweep.yml --status success --limit 1 \
+                   --json headSha --jq '.[0].headSha // empty' || true)
+
+          if [ -z "$BASE" ] || ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
+            BASE=$(git rev-list -1 --before="3 days ago" HEAD || true)
+          fi
+          if [ -z "$BASE" ]; then
+            BASE=$(git rev-list --max-parents=0 HEAD | tail -n 1)
+          fi
+
+          if [ "$BASE" = "$HEAD_SHA" ]; then
+            echo "Keine neuen Commits seit dem letzten Lauf."
+            exit 0
+          fi
+
+          CHANGED=$(git diff --name-only "$BASE" "$HEAD_SHA" -- . \
+            ':!*.md' ':!*.png' ':!*.jpg' ':!*.jpeg' ':!*.webp' ':!*.avif' \
+            ':!*.gif' ':!*.svg' ':!*.ico' ':!*.woff' ':!*.woff2' ':!*.pdf' | wc -l)
+          if [ "$CHANGED" -eq 0 ]; then
+            echo "Nur Doku oder Bilder geaendert."
+            exit 0
+          fi
+
+          {
+            echo "run=true"
+            echo "base=$BASE"
+            echo "head=$HEAD_SHA"
+          } >> "$GITHUB_OUTPUT"
+          echo "Sweep ueber $CHANGED Dateien, $BASE..$HEAD_SHA"
+
+      - uses: anthropics/claude-code-action@v1
+        if: steps.gate.outputs.run == 'true'
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          prompt: |
+            REPO: ${{ github.repository }}
+            BASE: ${{ steps.gate.outputs.base }}
+            HEAD: ${{ steps.gate.outputs.head }}
+
+            Mach einen Sicherheits-Check über alles, was sich zwischen BASE und HEAD auf dem Standard-Branch geändert hat.
+            Starte mit `git diff --stat BASE HEAD` und `git log --oneline BASE..HEAD`, sieh dir dann die geänderten Dateien an. Lies umliegenden Code nur, wenn du ihn zum Beurteilen brauchst. Prüfe nicht das ganze Repository.
+
+            Suche nach:
+            - Secrets, Tokens oder Zugangsdaten im Code oder in Konfigurationsdateien
+            - fehlender oder umgehbarer Authentifizierung und Autorisierung
+            - Injection (SQL, Command, XSS), SSRF, Path Traversal, unsicherer Deserialisierung
+            - ungeprüften Nutzereingaben, die in Datenbank, Shell, Dateisystem oder HTTP-Aufrufe fließen
+            - zu weiten Berechtigungen in GitHub-Workflows, Netlify-, Supabase- oder Server-Konfiguration
+            - neuen oder geänderten Abhängigkeiten, die riskant wirken
+            - Bugs mit Sicherheits- oder Datenverlust-Folgen
+
+            Regeln:
+            - Melde nur, was du im Code belegen kannst. Keine Stilfragen, keine Vermutungen.
+            - Gibt es keine Befunde: Leg kein Issue an und schreib keinen Kommentar. Beende den Lauf.
+            - Gibt es Befunde: Prüfe mit `gh issue list --state open --search "[Security-Sweep] in:title"`, ob schon ein offenes Sweep-Issue existiert. Wenn ja, häng die neuen Befunde mit `gh issue comment` dort an und wiederhole nichts, was schon drinsteht. Wenn nein, leg mit `gh issue create` genau ein Issue an, Titel "[Security-Sweep] <heutiges Datum>".
+            - Schreib auf Deutsch in Du-Form, kurz. Je Befund: Einstufung (KRITISCH, HOCH, MITTEL, NIEDRIG), Datei und Zeile, was das Problem ist, wie du es behebst. Sortiere nach Einstufung.
+            - Schreib niemals den Wert eines gefundenen Secrets ins Issue, nur Datei und Zeile.
+            - Ändere keinen Code.
+          claude_args: |
+            --model claude-sonnet-5-5
+            --max-turns 40
+            --allowedTools "Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(gh issue list:*),Bash(gh issue create:*),Bash(gh issue comment:*)"
