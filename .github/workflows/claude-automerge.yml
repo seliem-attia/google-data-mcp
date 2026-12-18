@@ -156,8 +156,12 @@ jobs:
             --disallowedTools "Bash,Edit,Write,WebFetch,WebSearch"
             --json-schema '{"type":"object","properties":{"verdict":{"type":"string","enum":["approve","reject"]},"high_findings":{"type":"integer"},"summary":{"type":"string"},"findings":{"type":"array","items":{"type":"object","properties":{"severity":{"type":"string","enum":["high","medium","low"]},"file":{"type":"string"},"note":{"type":"string"}},"required":["severity","note"]}}},"required":["verdict","high_findings","summary"]}'
 
+      - name: Claude-Fehler melden
+        if: ${{ !cancelled() && steps.gate.outputs.ok == 'true' && steps.claude.outcome == 'failure' }}
+        run: echo "PR #$PR: Claude-Lauf fehlgeschlagen (z. B. API-Guthaben), kein Kommentar, nächster Lauf versucht es erneut." >> "$GITHUB_STEP_SUMMARY"
+
       - name: Kommentieren und mergen
-        if: ${{ !cancelled() && steps.gate.outputs.ok == 'true' }}
+        if: ${{ !cancelled() && steps.gate.outputs.ok == 'true' && steps.claude.outcome == 'success' }}
         env:
           OUT: ${{ steps.claude.outputs.structured_output }}
         run: |
