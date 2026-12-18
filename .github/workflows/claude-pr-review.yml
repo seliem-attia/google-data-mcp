@@ -1,0 +1,71 @@
+# Claude prüft jeden neuen Pull Request einmal auf Bugs und Sicherheit.
+# Läuft über ANTHROPIC_API_KEY (API-Guthaben der Console), nicht über Nutzungsguthaben.
+# Erneut prüfen lassen: Label "claude-review" an den PR hängen.
+name: Claude PR Review
+
+on:
+  pull_request:
+    types: [opened, ready_for_review, reopened, labeled]
+    paths-ignore:
+      - "**/*.md"
+      - "**/*.png"
+      - "**/*.jpg"
+      - "**/*.jpeg"
+      - "**/*.webp"
+      - "**/*.avif"
+      - "**/*.gif"
+      - "**/*.svg"
+      - "**/*.ico"
+      - "**/*.woff"
+      - "**/*.woff2"
+      - "**/*.pdf"
+
+concurrency:
+  group: claude-pr-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    if: >-
+      github.event.pull_request.draft == false &&
+      github.actor != 'dependabot[bot]' &&
+      (github.event.action != 'labeled' || github.event.label.name == 'claude-review')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          prompt: |
+            REPO: ${{ github.repository }}
+            PR NUMBER: ${{ github.event.pull_request.number }}
+
+            Prüfe diesen Pull Request. Der PR-Branch ist bereits ausgecheckt.
+            Hol dir den Diff mit `gh pr diff` und lies umliegenden Code nur dort, wo du ihn zum Beurteilen brauchst.
+
+            Konzentriere dich ausschließlich auf:
+            1. Echte Bugs: Logikfehler, kaputte Randfälle, fehlende Fehlerbehandlung, Regressionen, Dinge, die den Build oder das Deployment brechen.
+            2. Sicherheit: Secrets oder Zugangsdaten im Code, fehlende Authentifizierung oder Autorisierung, Injection (SQL, Command, XSS), SSRF, unsichere Verarbeitung von Nutzereingaben, zu weite Berechtigungen, unsichere Abhängigkeiten oder Workflow-Änderungen.
+
+            Nicht melden: Stil, Formatierung, Benennung, Geschmacksfragen, fehlende Tests, Lob.
+
+            Regeln:
+            - Melde nur Befunde, bei denen du dir nach Blick in den Code sicher bist. Lieber drei belegte Befunde als zehn Vermutungen.
+            - Schreib auf Deutsch in Du-Form, kurz und konkret: was ist das Problem, warum ist es eins, wie behebst du es.
+            - Setz vor jeden Befund eine Einstufung: KRITISCH, HOCH, MITTEL oder NIEDRIG.
+            - Jeder Befund kommt als Inline-Kommentar an die betroffene Zeile, mit `mcp__github_inline_comment__create_inline_comment` und `confirmed: true`.
+            - Prüfe vorher mit `gh pr view --comments`, was schon kommentiert wurde, und wiederhole nichts.
+            - Zum Schluss genau ein Kommentar mit `gh pr comment`: höchstens fünf Zeilen, Anzahl der Befunde je Einstufung und das Wichtigste zuerst. Gibt es keine Befunde, schreib nur: "Keine Bugs oder Sicherheitsprobleme gefunden."
+            - Ändere keinen Code und gib nichts als normale Nachricht aus, nur GitHub-Kommentare.
+          claude_args: |
+            --model claude-sonnet-5-5
+            --max-turns 30
+            --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*),Read,Grep,Glob"
