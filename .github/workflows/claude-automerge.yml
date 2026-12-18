@@ -201,6 +201,9 @@ jobs:
           OUT=$(cat .review/out.json)
           verdict=$(jq -r '.verdict // "reject"' <<< "$OUT")
           high=$(jq -r '.high_findings // 1' <<< "$OUT")
+          # Nicht nur der Zahl trauen: jeder Befund der Stufe high blockiert.
+          listed=$(jq '[.findings[]? | select(.severity == "high")] | length' <<< "$OUT")
+          [ "$listed" -le "$high" ] || high=$listed
           {
             echo "<!-- claude-review:$SHA -->"
             if [ "$verdict" = "approve" ] && [ "$high" = "0" ]; then
